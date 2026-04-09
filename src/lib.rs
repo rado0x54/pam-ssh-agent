@@ -12,8 +12,9 @@ mod pamext;
 #[cfg(test)]
 mod test;
 mod verify;
+mod webauthn;
 
-pub use crate::agent::SSHAgent;
+pub use crate::agent::{AgentClient, SSHAgent};
 pub use crate::auth::authenticate;
 use pam::constants::{PamFlag, PamResultCode};
 use pam::module::{PamHandle, PamHooks};
@@ -27,7 +28,6 @@ use crate::pamext::PamHandleExt;
 use anyhow::{Context, Result, anyhow};
 use args::Args;
 use log::{debug, error, info};
-use ssh_agent_client_rs::Client;
 use ssh_key::PublicKey;
 use std::ffi::CStr;
 use std::path::Path;
@@ -101,7 +101,7 @@ fn do_authenticate(args: &Args, handle: &PamHandle) -> Result<()> {
         info!("Invoking command '{authorized_keys_command}' to obtain keys");
     }
 
-    let ssh_agent_client = Client::connect(Path::new(path.as_str()))?;
+    let ssh_agent_client = AgentClient::connect(Path::new(path.as_str()))?;
 
     let filter = IdentityFilter::new(
         Path::new(args.file.as_str()),

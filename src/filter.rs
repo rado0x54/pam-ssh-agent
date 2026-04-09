@@ -2,6 +2,8 @@ use crate::cmd;
 use crate::environment::get_uid;
 use anyhow::Result;
 use anyhow::anyhow;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use log::{debug, info};
 use ssh_agent_client_rs::Identity;
 use ssh_agent_client_rs::Identity::{Certificate, PublicKey};
@@ -12,6 +14,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 use uzers::uid_t;
+
+const WEBAUTHN_SK_ALGO: &str = "webauthn-sk-ecdsa-sha2-nistp256@openssh.com";
+const SK_ALGO: &str = "sk-ecdsa-sha2-nistp256@openssh.com";
 
 /// An IdentityFilter can determine if an Identity provided by the ssh-agent is trusted or not
 /// by this plugin. It is constructed from files or commands providing regular ssh keys or
@@ -120,7 +125,9 @@ fn from_file(filename: &Path, ca_keys: bool) -> Result<Vec<Authorized>> {
 }
 
 fn from_str(buf: &str, what: &str, ca_keys: bool) -> Result<Vec<Authorized>> {
-    let keys: AuthorizedKeys = AuthorizedKeys::new(buf);
+    // Pre-process: normalize webauthn-sk-ecdsa keys so the ssh-key crate can parse them
+    let normalized = normalize_webauthn_keys(buf);
+    let keys: AuthorizedKeys = AuthorizedKeys::new(&normalized);
     let iter = keys.enumerate().filter_map(move |(i, ak)| match ak {
         Ok(entry) => {
             let key_data = entry.public_key().key_data().to_owned();
@@ -135,6 +142,83 @@ fn from_str(buf: &str, what: &str, ca_keys: bool) -> Result<Vec<Authorized>> {
         }
     });
     Ok(iter.collect())
+}
+
+/// Rewrite `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` keys to use the canonical
+/// `sk-ecdsa-sha2-nistp256@openssh.com` algorithm so the `ssh-key` crate can parse them.
+/// The wire format is identical; only the algorithm string differs.
+fn normalize_webauthn_keys(buf: &str) -> String {
+    buf.lines()
+        .map(|line| {
+            // Find the webauthn algorithm either at start of line or after options
+            if !line.contains(WEBAUTHN_SK_ALGO) {
+                return line.to_string();
+            }
+            match normalize_webauthn_line(line) {
+                Ok(normalized) => {
+                    debug!("Normalized WebAuthn key: {WEBAUTHN_SK_ALGO} -> {SK_ALGO}");
+                    normalized
+                }
+                Err(e) => {
+                    info!("Failed to normalize WebAuthn key line: {e}");
+                    line.to_string()
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Normalize a single authorized_keys line containing a webauthn-sk-ecdsa key.
+/// Rewrites both the algorithm prefix and the algorithm inside the base64 key blob.
+fn normalize_webauthn_line(line: &str) -> Result<String> {
+    // Split into parts: [options...] algorithm base64 [comment]
+    // The algorithm field contains WEBAUTHN_SK_ALGO
+    let parts: Vec<&str> = line.split_whitespace().collect();
+
+    // Find which part is the algorithm
+    let algo_idx = parts
+        .iter()
+        .position(|&p| p == WEBAUTHN_SK_ALGO)
+        .ok_or_else(|| anyhow!("webauthn algorithm not found as a distinct field"))?;
+
+    let b64_idx = algo_idx + 1;
+    if b64_idx >= parts.len() {
+        return Err(anyhow!("No base64 data after algorithm"));
+    }
+
+    // Decode the base64 key blob
+    let blob = BASE64_STANDARD.decode(parts[b64_idx])?;
+
+    // The blob starts with a length-prefixed algorithm string — replace it
+    if blob.len() < 4 {
+        return Err(anyhow!("Key blob too short"));
+    }
+    let algo_len = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    if blob.len() < 4 + algo_len {
+        return Err(anyhow!("Key blob algorithm string truncated"));
+    }
+    let embedded_algo = std::str::from_utf8(&blob[4..4 + algo_len])?;
+    if embedded_algo != WEBAUTHN_SK_ALGO {
+        return Err(anyhow!(
+            "Embedded algorithm '{embedded_algo}' doesn't match expected '{WEBAUTHN_SK_ALGO}'"
+        ));
+    }
+
+    // Build new blob with canonical algorithm
+    let mut new_blob = Vec::with_capacity(blob.len());
+    new_blob.extend(&(SK_ALGO.len() as u32).to_be_bytes());
+    new_blob.extend(SK_ALGO.as_bytes());
+    new_blob.extend(&blob[4 + algo_len..]); // rest of key data unchanged
+
+    let new_b64 = BASE64_STANDARD.encode(&new_blob);
+
+    // Reconstruct the line with normalized algorithm and blob
+    let mut new_parts: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+    new_parts[algo_idx] = SK_ALGO.to_string();
+    new_parts[b64_idx] = new_b64;
+
+    Ok(new_parts.join(" "))
 }
 
 #[cfg(test)]
@@ -201,6 +285,26 @@ mod tests {
             panic!("test.sh should have failed");
         };
         assert!(format!("{:?}", e).contains("Non-zero exit status"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_webauthn_key_normalization() -> anyhow::Result<()> {
+        let path = Path::new(data!("webauthn_localhost.pub"));
+        let filter = IdentityFilter::from_authorized_file(path)?;
+
+        // The key should have been normalized from webauthn-sk-ecdsa to sk-ecdsa
+        // and parse correctly. Construct the same key with canonical prefix to verify
+        // it matches.
+        let canonical_key_line = std::fs::read_to_string(path)?;
+        assert!(canonical_key_line.contains("webauthn-sk-ecdsa"));
+
+        // The filter should contain the key (normalized to sk-ecdsa internally)
+        let normalized_line = super::normalize_webauthn_keys(&canonical_key_line);
+        let pk = PublicKey::from_openssh(normalized_line.trim())?;
+        let identity: Identity = pk.into();
+        assert!(filter.filter(&identity), "Normalized WebAuthn key should match");
 
         Ok(())
     }

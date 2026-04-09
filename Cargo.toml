@@ -17,6 +17,7 @@ crate-type = ["lib", "cdylib"]
 ssh-agent-client-rs = "1.1.1"
 getrandom = "0.3.3"
 ssh-key = { version = "0.6.7", features = ["crypto"] }
+ssh-encoding = "0.2.0"
 signature = "2.2.0"
 anyhow = "1.0.98"
 pam-bindings = "0.1.1"
@@ -26,19 +27,20 @@ uzers = { version = "0.12.1", default-features = false }
 # Keep this on 0.3.x until https://bugzilla.redhat.com/show_bug.cgi?id=2272456 is resolved
 hostname = { version = "0.3.1", default-features = false }
 log = "0.4.27"
+p256 = { version = "0.13.2", features = ["ecdsa"] }
+sha2 = "0.10"
+base64 = "0.22.1"
+serde_json = "1"
 
 # The native-crypto dependencies
 openssl = { version = "0.10.73", optional = true }
-p256 = { version = "0.13.2", optional = true }
 p384 = { version = "0.13.1", optional = true }
 p521 = { version = "0.13.3", optional = true }
 wait-timeout = "0.2.1"
 
 [dev-dependencies]
-base64 = "0.22.1"
-ssh-encoding = "0.2.0"
 env_logger = "0.11.8"
 
 [features]
-native-crypto = ["dep:openssl", "dep:p256", "dep:p384", "dep:p521"]
+native-crypto = ["dep:openssl", "dep:p384", "dep:p521"]
 
