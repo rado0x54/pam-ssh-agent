@@ -1,11 +1,13 @@
 pub use crate::agent::SSHAgent;
 use crate::filter::IdentityFilter;
 use crate::verify::verify;
+use crate::webauthn;
 use Identity::{Certificate, PublicKey};
 use anyhow::{Result, anyhow};
 use log::{debug, info};
 use ssh_agent_client_rs::{Error as SACError, Identity};
 use ssh_key::HashAlg;
+use ssh_key::public::KeyData;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CHALLENGE_SIZE: usize = 32;
@@ -50,12 +52,49 @@ pub fn authenticate(
 fn sign_and_verify(identity: Identity<'static>, agent: &mut impl SSHAgent) -> Result<bool> {
     let mut data: [u8; CHALLENGE_SIZE] = [0_u8; CHALLENGE_SIZE];
     getrandom::fill(data.as_mut_slice()).map_err(|_| anyhow!("Failed to obtain random data"))?;
-    let sig = agent.sign(identity.clone(), &data)?;
-    match identity {
-        PublicKey(key) => verify(key.key_data(), &data, &sig)?,
-        Certificate(cert) => verify(cert.public_key(), &data, &sig)?,
-    };
+
+    // Check if this is a WebAuthn SK key (application != "ssh:")
+    let sk_key = get_webauthn_sk_key(&identity).cloned();
+
+    if let Some(ref sk_key) = sk_key {
+        // WebAuthn path: use sign_raw to preserve extra fields
+        info!("Using WebAuthn SK verification for application '{}'", sk_key.application());
+        let raw_sig = agent.sign_raw(identity, &data)?;
+
+        if !webauthn::is_webauthn_signature(&raw_sig, sk_key.application()) {
+            return Err(anyhow!(
+                "Expected WebAuthn signature for SK key with application '{}', but got standard signature",
+                sk_key.application()
+            ));
+        }
+
+        webauthn::verify_webauthn_sk(sk_key, &data, &raw_sig)
+            .map_err(|e| anyhow!("WebAuthn verification failed: {e}"))?;
+    } else {
+        // Standard path: use regular sign + verify
+        let sig = agent.sign(identity.clone(), &data)?;
+        match identity {
+            PublicKey(key) => verify(key.key_data(), &data, &sig)?,
+            Certificate(cert) => verify(cert.public_key(), &data, &sig)?,
+        };
+    }
+
     Ok(true)
+}
+
+/// Extract the SK ECDSA P-256 key data if this identity is a WebAuthn SK key
+/// (i.e. application != "ssh:").
+fn get_webauthn_sk_key<'a>(identity: &'a Identity<'a>) -> Option<&'a ssh_key::public::SkEcdsaSha2NistP256> {
+    let key_data = match identity {
+        PublicKey(key) => key.key_data(),
+        Certificate(cert) => cert.public_key(),
+    };
+    if let KeyData::SkEcdsaSha2NistP256(sk) = key_data {
+        if webauthn::is_webauthn_sk(sk.application()) {
+            return Some(sk);
+        }
+    }
+    None
 }
 
 fn validate_cert(cert: &ssh_key::Certificate, when: SystemTime, principal: &str) -> bool {
