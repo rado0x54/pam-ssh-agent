@@ -14,14 +14,13 @@ mod test;
 mod verify;
 mod webauthn;
 
-pub use crate::agent::SSHAgent;
+pub use crate::agent::{AgentClient, SSHAgent};
 pub use crate::auth::authenticate;
 use pam::constants::{PamFlag, PamResultCode};
 use pam::module::{PamHandle, PamHooks};
 use std::env;
 use std::env::VarError;
 
-use crate::agent::AgentClient;
 use crate::environment::{Environment, UnixEnvironment};
 use crate::filter::IdentityFilter;
 use crate::logging::init_logging;
